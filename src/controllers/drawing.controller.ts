@@ -4,9 +4,18 @@ import prisma from '../config/prisma';
 import { AuthRequest } from '../middleware/auth';
 import { io } from '../server';
 
+const IMAGE_URI_REGEX =
+  /^(https?:\/\/.+|data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+)$/i;
+
 const saveDrawingSchema = z.object({
-  imageUrl: z.string().min(1),
-  strokeData: z.string().optional(),
+  imageUrl: z
+    .string()
+    .min(1)
+    .max(2_500_000, 'Drawing image payload exceeds maximum allowed size')
+    .refine((val) => IMAGE_URI_REGEX.test(val.trim()), {
+      message: 'Drawing image must be a valid HTTP(S) URL or PNG/JPEG/WEBP data URI',
+    }),
+  strokeData: z.string().max(1_500_000).optional(),
   caption: z.string().max(100).optional(),
 });
 
@@ -51,7 +60,7 @@ export const saveDrawing = async (req: AuthRequest, res: Response): Promise<void
     });
 
     // Update couple's latest widget preview cache
-    await prisma.coupleSpace.update({
+    const updatedSpace = await prisma.coupleSpace.update({
       where: { id: coupleId },
       data: {
         latestWidgetType: 'DRAWING',
@@ -59,6 +68,7 @@ export const saveDrawing = async (req: AuthRequest, res: Response): Promise<void
         latestWidgetSender: user.name,
         latestWidgetTimestamp: new Date(),
       },
+      select: { streakCount: true },
     });
 
     // Broadcast new drawing event to partner in the space
@@ -68,6 +78,7 @@ export const saveDrawing = async (req: AuthRequest, res: Response): Promise<void
       senderId: userId,
       senderName: user.name,
       imageUrl,
+      streakCount: updatedSpace.streakCount,
       caption: caption || 'Sent a new drawing for your widget! 🎨',
       timestamp: drawing.createdAt.toISOString(),
     });
@@ -98,7 +109,7 @@ export const getDrawings = async (req: AuthRequest, res: Response): Promise<void
     const drawings = await prisma.drawing.findMany({
       where: { coupleId: user.coupleId },
       orderBy: { createdAt: 'desc' },
-      take: 30,
+      take: 20,
       include: {
         sender: {
           select: { id: true, name: true, avatarUrl: true },

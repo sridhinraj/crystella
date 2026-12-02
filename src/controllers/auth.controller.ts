@@ -128,14 +128,22 @@ export const login = async (req: Request, res: Response): Promise<void> => {
   }
 };
 
+const socialLoginSchema = z.object({
+  provider: z.string().min(1).max(32).optional(),
+  email: z.string().trim().email().transform((val) => val.toLowerCase()),
+  name: z.string().trim().min(1).max(60).optional(),
+  avatarUrl: z.string().max(256).nullable().optional(),
+});
+
 export const socialLogin = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { provider, email, name, avatarUrl } = req.body;
-
-    if (!email) {
-      res.status(400).json({ error: 'Email is required for social login' });
+    const parsed = socialLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid name and identifier are required' });
       return;
     }
+
+    const { provider, email, name, avatarUrl } = parsed.data;
 
     let user = await prisma.user.findUnique({
       where: { email },
@@ -151,11 +159,11 @@ export const socialLogin = async (req: Request, res: Response): Promise<void> =>
     });
 
     if (!user) {
-      // Auto-register social user
+      // Auto-register passwordless/social user
       user = await prisma.user.create({
         data: {
           email,
-          name: name || (email.split('@')[0]),
+          name: name || email.split('@')[0],
           passwordHash: await bcrypt.hash(`social_${provider}_${Date.now()}`, 10),
           avatarUrl: avatarUrl || null,
         },
@@ -169,12 +177,24 @@ export const socialLogin = async (req: Request, res: Response): Promise<void> =>
           },
         },
       });
+    } else {
+      user = await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          lastActiveAt: new Date(),
+          ...(name && name !== user.name ? { name } : {}),
+        },
+        include: {
+          coupleSpace: {
+            include: {
+              users: {
+                select: { id: true, name: true, email: true, avatarUrl: true, lastActiveAt: true },
+              },
+            },
+          },
+        },
+      });
     }
-
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastActiveAt: new Date() },
-    });
 
     const token = jwt.sign({ id: user.id, email: user.email }, config.jwtSecret, {
       expiresIn: config.jwtExpiresIn as any,

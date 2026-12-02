@@ -24,6 +24,8 @@ model User {
   drawingsSent     Drawing[]    @relation("UserDrawings")
   notesSent        LoveNote[]   @relation("UserNotes")
   memoriesCreated  Memory[]     @relation("UserMemories")
+
+  @@index([coupleId])
 }
 
 model CoupleSpace {
@@ -69,17 +71,25 @@ model Drawing {
   imageUrl    String
   caption     String?
   createdAt   DateTime    @default(now())
+
+  @@index([coupleId, createdAt])
 }
 
 model LoveNote {
-  id          String      @id @default(uuid())
-  coupleId    String
-  couple      CoupleSpace @relation(fields: [coupleId], references: [id], onDelete: Cascade)
-  senderId    String
-  sender      User        @relation("UserNotes", fields: [senderId], references: [id])
-  type        String      // "EMOJI" | "TEXT" | "TAP"
-  content     String
-  createdAt   DateTime    @default(now())
+  id            String      @id @default(uuid())
+  coupleId      String
+  couple        CoupleSpace @relation(fields: [coupleId], references: [id], onDelete: Cascade)
+  senderId      String
+  sender        User        @relation("UserNotes", fields: [senderId], references: [id])
+  type          String      // "EMOJI" | "TEXT" | "TAP"
+  content       String
+  clientEventId String?     @unique
+  status        String      @default("SENT") // SENT, DELIVERED, READ
+  deliveredAt   DateTime?
+  readAt        DateTime?
+  createdAt     DateTime    @default(now())
+
+  @@index([coupleId, createdAt])
 }
 
 model QuestTask {

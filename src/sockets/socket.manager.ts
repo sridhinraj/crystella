@@ -5,6 +5,7 @@ import prisma from '../config/prisma';
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
+  userName?: string;
   coupleId?: string;
 }
 
@@ -24,7 +25,7 @@ export const setupSocketHandlers = (io: SocketIOServer) => {
       const decoded = jwt.verify(token, config.jwtSecret) as { id: string; email: string };
       const user = await prisma.user.findUnique({
         where: { id: decoded.id },
-        select: { id: true, coupleId: true },
+        select: { id: true, name: true, coupleId: true },
       });
 
       if (!user) {
@@ -32,6 +33,7 @@ export const setupSocketHandlers = (io: SocketIOServer) => {
       }
 
       socket.userId = user.id;
+      socket.userName = user.name;
       socket.coupleId = user.coupleId || undefined;
       next();
     } catch (err) {
@@ -43,13 +45,30 @@ export const setupSocketHandlers = (io: SocketIOServer) => {
     const userId = socket.userId;
     let coupleId = socket.coupleId;
 
+    const emitPresenceState = async (room: string) => {
+      try {
+        const socketsInRoom = await io.in(room).fetchSockets();
+        const partnerOnline = socketsInRoom.some(
+          (s: any) => s.userId && s.userId !== userId
+        );
+        socket.emit('presence:state', { partnerOnline });
+      } catch (_) {}
+    };
+
     const joinRoom = (targetCoupleId: string) => {
+      const room = `space_${targetCoupleId}`;
+      // Leave stale couple rooms if user re-paired into a different space
+      for (const existingRoom of socket.rooms) {
+        if (existingRoom.startsWith('space_') && existingRoom !== room) {
+          socket.leave(existingRoom);
+        }
+      }
       coupleId = targetCoupleId;
       socket.coupleId = targetCoupleId;
-      const room = `space_${targetCoupleId}`;
       socket.join(room);
-      console.log(`[Socket] User ${userId} joined room ${room}`);
+      console.log(`[Socket] User ${userId} (${socket.userName}) joined room ${room}`);
       socket.to(room).emit('presence:update', { userId, status: 'online' });
+      emitPresenceState(room);
     };
 
     if (coupleId) {
@@ -64,9 +83,10 @@ export const setupSocketHandlers = (io: SocketIOServer) => {
         try {
           const user = await prisma.user.findUnique({
             where: { id: userId },
-            select: { coupleId: true },
+            select: { coupleId: true, name: true },
           });
           if (user?.coupleId) targetId = user.coupleId;
+          if (user?.name) socket.userName = user.name;
         } catch (_) {}
       }
       if (targetId) {
@@ -75,14 +95,29 @@ export const setupSocketHandlers = (io: SocketIOServer) => {
       }
     });
 
+    // Client lightweight heartbeat
+    socket.on('presence:ping', async () => {
+      const room = await getRoom();
+      if (room) {
+        await emitPresenceState(room);
+      }
+    });
+
     const getRoom = async (): Promise<string | null> => {
-      if (coupleId) return `space_${coupleId}`;
+      if (coupleId) {
+        const room = `space_${coupleId}`;
+        if (!socket.rooms.has(room)) {
+          socket.join(room);
+        }
+        return room;
+      }
       if (userId) {
         try {
           const user = await prisma.user.findUnique({
             where: { id: userId },
-            select: { coupleId: true },
+            select: { coupleId: true, name: true },
           });
+          if (user?.name) socket.userName = user.name;
           if (user?.coupleId) {
             joinRoom(user.coupleId);
             return `space_${user.coupleId}`;
@@ -92,63 +127,181 @@ export const setupSocketHandlers = (io: SocketIOServer) => {
       return null;
     };
 
-    // Drawing real-time stroke relay
-    socket.on('draw:stroke', async (strokeData) => {
-      const room = await getRoom();
-      if (room) {
-        socket.to(room).emit('draw:stroke', {
-          senderId: userId,
-          ...strokeData,
-        });
+    // Drawing real-time stroke relay (completed stroke)
+    socket.on('draw:stroke', async (strokeData, ack?: (res: any) => void) => {
+      try {
+        const room = await getRoom();
+        if (room && strokeData && typeof strokeData === 'object') {
+          socket.to(room).emit('draw:stroke', {
+            senderId: userId,
+            ...strokeData,
+          });
+          if (typeof ack === 'function') {
+            ack({ ok: true, strokeId: strokeData.strokeId });
+          }
+        } else if (typeof ack === 'function') {
+          ack({ ok: false });
+        }
+      } catch (_) {
+        if (typeof ack === 'function') ack({ ok: false });
       }
     });
 
-    socket.on('draw:undo', async () => {
-      const room = await getRoom();
-      if (room) {
-        socket.to(room).emit('draw:undo', { senderId: userId });
+    // Drawing live in-progress stroke streaming relay
+    socket.on('draw:stroke_progress', async (strokeData) => {
+      try {
+        const room = await getRoom();
+        if (room && strokeData && typeof strokeData === 'object') {
+          socket.to(room).emit('draw:stroke_progress', {
+            senderId: userId,
+            ...strokeData,
+          });
+        }
+      } catch (_) {}
+    });
+
+    socket.on('draw:undo', async (data?: { strokeId?: string }) => {
+      try {
+        const room = await getRoom();
+        if (room) {
+          socket.to(room).emit('draw:undo', {
+            senderId: userId,
+            strokeId: data?.strokeId,
+          });
+        }
+      } catch (_) {}
+    });
+
+    socket.on('draw:clear', async (ack?: (res: any) => void) => {
+      try {
+        const room = await getRoom();
+        if (room) {
+          socket.to(room).emit('draw:clear', { senderId: userId });
+          if (typeof ack === 'function') ack({ ok: true });
+        } else if (typeof ack === 'function') {
+          ack({ ok: false });
+        }
+      } catch (_) {
+        if (typeof ack === 'function') ack({ ok: false });
       }
     });
 
-    socket.on('draw:clear', async () => {
-      const room = await getRoom();
-      if (room) {
-        socket.to(room).emit('draw:clear', { senderId: userId });
-      }
+    // Canvas state recovery on reconnect or late screen open
+    socket.on('draw:sync_request', async (data?: { requestId?: string }) => {
+      try {
+        const room = await getRoom();
+        if (room) {
+          socket.to(room).emit('draw:sync_request', {
+            senderId: userId,
+            requestId: data?.requestId,
+          });
+        }
+      } catch (_) {}
+    });
+
+    socket.on('draw:sync_state', async (data?: { strokes?: unknown[]; requestId?: string }) => {
+      try {
+        const room = await getRoom();
+        if (room && data && Array.isArray(data.strokes)) {
+          socket.to(room).emit('draw:sync_state', {
+            senderId: userId,
+            requestId: data.requestId,
+            strokes: data.strokes,
+          });
+        }
+      } catch (_) {}
     });
 
     // Instant love tap / thinking of you nudge
-    socket.on('note:tap', async (data) => {
-      const room = await getRoom();
-      if (room) {
-        let senderName = 'Your Partner';
-        try {
-          const sender = await prisma.user.findUnique({
-            where: { id: userId },
-            select: { name: true },
-          });
-          if (sender) senderName = sender.name;
-        } catch (_) {}
+    socket.on('note:tap', async (data, ack?: (res: any) => void) => {
+      try {
+        const room = await getRoom();
+        const eventId = data?.eventId || data?.clientEventId;
+        if (room) {
+          let senderName = socket.userName || 'Your Partner';
+          let streakCount = 1;
+          if (userId) {
+            try {
+              const sender = await prisma.user.findUnique({
+                where: { id: userId },
+                select: {
+                  name: true,
+                  coupleSpace: { select: { streakCount: true } },
+                },
+              });
+              if (sender?.name) {
+                senderName = sender.name;
+                socket.userName = sender.name;
+              }
+              if (typeof sender?.coupleSpace?.streakCount === 'number') {
+                streakCount = sender.coupleSpace.streakCount;
+              }
+            } catch (_) {}
+          }
 
-        socket.to(room).emit('note:tap', {
-          senderId: userId,
-          senderName,
-          type: data.type || 'TAP',
-          content: data.content || 'Sent you love!',
-          timestamp: new Date().toISOString(),
-        });
+          const timestamp = new Date().toISOString();
+          socket.to(room).emit('note:tap', {
+            eventId,
+            senderId: userId,
+            senderName,
+            type: data?.type || 'TAP',
+            content: data?.content || 'Sent you love!',
+            streakCount,
+            timestamp,
+            source: 'socket',
+          });
+          if (typeof ack === 'function') {
+            ack({ ok: true, eventId, status: 'SENT', timestamp });
+          }
+        } else if (typeof ack === 'function') {
+          ack({ ok: false, eventId });
+        }
+      } catch (_) {
+        if (typeof ack === 'function') ack({ ok: false });
       }
     });
 
-    // Realtime game actions
-    socket.on('game:action', async (gameAction) => {
-      const room = await getRoom();
-      if (room) {
-        socket.to(room).emit('game:action', {
-          senderId: userId,
-          ...gameAction,
+    // Real-time delivery/read receipts from receiver
+    socket.on('note:status', async (data?: { noteIds?: string[]; status?: 'DELIVERED' | 'READ' }) => {
+      try {
+        const room = await getRoom();
+        const noteIds = Array.isArray(data?.noteIds) ? data!.noteIds.slice(0, 50) : [];
+        const status = data?.status === 'READ' ? 'READ' : 'DELIVERED';
+        if (!room || noteIds.length === 0 || !coupleId || !userId) return;
+
+        const now = new Date();
+        await prisma.loveNote.updateMany({
+          where: {
+            coupleId,
+            senderId: { not: userId },
+            OR: [{ id: { in: noteIds } }, { clientEventId: { in: noteIds } }],
+          },
+          data:
+            status === 'READ'
+              ? { status: 'READ', readAt: now, deliveredAt: now }
+              : { status: 'DELIVERED', deliveredAt: now },
         });
-      }
+
+        socket.to(room).emit('note:status', {
+          noteIds,
+          status,
+          updatedBy: userId,
+          updatedAt: now.toISOString(),
+        });
+      } catch (_) {}
+    });
+
+    // Realtime game actions, quests & widget updates
+    socket.on('game:action', async (gameAction) => {
+      try {
+        const room = await getRoom();
+        if (room && gameAction && typeof gameAction === 'object') {
+          socket.to(room).emit('game:action', {
+            senderId: userId,
+            ...gameAction,
+          });
+        }
+      } catch (_) {}
     });
 
     socket.on('disconnect', () => {

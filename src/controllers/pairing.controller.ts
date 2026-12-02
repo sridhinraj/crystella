@@ -1,7 +1,9 @@
 import { Response } from 'express';
 import { z } from 'zod';
 import prisma from '../config/prisma';
+import { config } from '../config/env';
 import { AuthRequest } from '../middleware/auth';
+import { io } from '../server';
 
 function generateRandom6Code(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // No ambiguous characters like 0/O, 1/I
@@ -34,7 +36,6 @@ export const generateCode = async (req: AuthRequest, res: Response): Promise<voi
     }
 
     let code = generateRandom6Code();
-    // Ensure uniqueness
     let existing = await prisma.coupleSpace.findUnique({ where: { inviteCode: code } });
     while (existing) {
       code = generateRandom6Code();
@@ -45,7 +46,6 @@ export const generateCode = async (req: AuthRequest, res: Response): Promise<voi
 
     let coupleSpace;
     if (user.coupleSpace && user.coupleSpace.status === 'PENDING') {
-      // Refresh existing pending space
       coupleSpace = await prisma.coupleSpace.update({
         where: { id: user.coupleSpace.id },
         data: {
@@ -54,7 +54,6 @@ export const generateCode = async (req: AuthRequest, res: Response): Promise<voi
         },
       });
     } else {
-      // Create new space
       coupleSpace = await prisma.coupleSpace.create({
         data: {
           inviteCode: code,
@@ -83,6 +82,14 @@ const joinCodeSchema = z.object({
   code: z.string().min(6).max(6).transform((val) => val.toUpperCase().trim()),
 });
 
+class PairingConflictError extends Error {
+  statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
 export const joinWithCode = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.id;
@@ -95,75 +102,74 @@ export const joinWithCode = async (req: AuthRequest, res: Response): Promise<voi
 
     const { code } = parsed.data;
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      include: { coupleSpace: true },
-    });
-
-    if (!user) {
-      res.status(404).json({ error: 'User not found' });
-      return;
-    }
-
-    if (user.coupleSpace && user.coupleSpace.status === 'ACTIVE') {
-      res.status(400).json({ error: 'You are already paired in an active couple space.' });
-      return;
-    }
-
-    const space = await prisma.coupleSpace.findUnique({
-      where: { inviteCode: code },
-      include: { users: true },
-    });
-
-    if (!space) {
-      res.status(404).json({ error: 'Invalid invite code or space does not exist.' });
-      return;
-    }
-
-    if (space.codeExpiresAt && space.codeExpiresAt < new Date()) {
-      res.status(400).json({ error: 'This invite code has expired. Ask your partner to generate a new one.' });
-      return;
-    }
-
-    // Check if user is trying to pair with themselves
-    if (space.users.some((u) => u.id === userId)) {
-      res.status(400).json({ error: 'You cannot pair with yourself using your own code.' });
-      return;
-    }
-
-    if (space.users.length >= 2) {
-      res.status(400).json({ error: 'This space already has 2 partners paired.' });
-      return;
-    }
-
-    // If user previously had an orphaned pending space, clean it up
-    if (user.coupleSpace && user.coupleSpace.status === 'PENDING') {
-      await prisma.user.update({
+    // Atomic transaction prevents race conditions where 2 partners could join a single code simultaneously
+    const updatedSpace = await prisma.$transaction(async (tx) => {
+      const user = await tx.user.findUnique({
         where: { id: userId },
-        data: { coupleId: null },
+        include: { coupleSpace: true },
       });
-      const pendingUsersCount = await prisma.user.count({ where: { coupleId: user.coupleSpace.id } });
-      if (pendingUsersCount === 0) {
-        await prisma.coupleSpace.delete({ where: { id: user.coupleSpace.id } });
-      }
-    }
 
-    // Join the space, activate it, consume invite code
-    const updatedSpace = await prisma.coupleSpace.update({
-      where: { id: space.id },
-      data: {
-        status: 'ACTIVE',
-        inviteCode: null,
-        codeExpiresAt: null,
-        users: {
-          connect: { id: userId },
+      if (!user) {
+        throw new PairingConflictError(404, 'User not found');
+      }
+
+      if (user.coupleSpace && user.coupleSpace.status === 'ACTIVE') {
+        throw new PairingConflictError(400, 'You are already paired in an active couple space.');
+      }
+
+      const space = await tx.coupleSpace.findUnique({
+        where: { inviteCode: code },
+        include: { users: true },
+      });
+
+      if (!space) {
+        throw new PairingConflictError(404, 'Invalid invite code or space does not exist.');
+      }
+
+      if (space.codeExpiresAt && space.codeExpiresAt < new Date()) {
+        throw new PairingConflictError(400, 'This invite code has expired. Ask your partner to generate a new one.');
+      }
+
+      if (space.users.some((u) => u.id === userId)) {
+        throw new PairingConflictError(400, 'You cannot pair with yourself using your own code.');
+      }
+
+      if (space.users.length >= 2) {
+        throw new PairingConflictError(409, 'This space already has 2 partners paired.');
+      }
+
+      // Clean up orphaned pending space if user created one previously
+      if (user.coupleSpace && user.coupleSpace.status === 'PENDING') {
+        await tx.user.update({
+          where: { id: userId },
+          data: { coupleId: null },
+        });
+        const pendingUsersCount = await tx.user.count({ where: { coupleId: user.coupleSpace.id } });
+        if (pendingUsersCount === 0) {
+          await tx.coupleSpace.delete({ where: { id: user.coupleSpace.id } });
+        }
+      }
+
+      return tx.coupleSpace.update({
+        where: { id: space.id },
+        data: {
+          status: 'ACTIVE',
+          inviteCode: null,
+          codeExpiresAt: null,
+          users: {
+            connect: { id: userId },
+          },
         },
-      },
-      include: {
-        users: {
-          select: { id: true, name: true, email: true, avatarUrl: true, lastActiveAt: true },
+        include: {
+          users: {
+            select: { id: true, name: true, email: true, avatarUrl: true, lastActiveAt: true },
+          },
         },
-      },
+      });
+    });
+
+    io.to(`space_${updatedSpace.id}`).emit('space:paired', {
+      coupleSpace: updatedSpace,
     });
 
     res.json({
@@ -171,15 +177,24 @@ export const joinWithCode = async (req: AuthRequest, res: Response): Promise<voi
       coupleSpace: updatedSpace,
     });
   } catch (error) {
+    if (error instanceof PairingConflictError) {
+      res.status(error.statusCode).json({ error: error.message });
+      return;
+    }
     console.error('joinWithCode error:', error);
     res.status(500).json({ error: 'Failed to pair with invite code' });
   }
 };
 
 export const simulatePartnerJoin = async (req: AuthRequest, res: Response): Promise<void> => {
+  if (config.nodeEnv === 'production') {
+    res.status(403).json({ error: 'Demo partner simulation is disabled in production' });
+    return;
+  }
+
   try {
     const userId = req.user!.id;
-    let user = await prisma.user.findUnique({
+    const user = await prisma.user.findUnique({
       where: { id: userId },
       include: { coupleSpace: true },
     });
@@ -191,7 +206,6 @@ export const simulatePartnerJoin = async (req: AuthRequest, res: Response): Prom
 
     let spaceId = user.coupleSpace?.id;
     if (!spaceId) {
-      // Create pending space first
       const newSpace = await prisma.coupleSpace.create({
         data: {
           status: 'PENDING',
@@ -201,7 +215,6 @@ export const simulatePartnerJoin = async (req: AuthRequest, res: Response): Prom
       spaceId = newSpace.id;
     }
 
-    // Find or create demo partner Aria
     let demoPartner = await prisma.user.findUnique({
       where: { email: 'aria@crystella.love' },
     });
@@ -217,7 +230,6 @@ export const simulatePartnerJoin = async (req: AuthRequest, res: Response): Prom
       });
     }
 
-    // Connect demo partner to this space and activate
     const activeSpace = await prisma.coupleSpace.update({
       where: { id: spaceId },
       data: {
@@ -288,8 +300,79 @@ export const getPairingStatus = async (req: AuthRequest, res: Response): Promise
   }
 };
 
+/**
+ * Lightweight widget status check that skips returning heavy base64 image content
+ * when the client already holds the latest `latestWidgetTimestamp`.
+ */
+export const getWidgetStatus = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.id;
+    const sinceParam = typeof req.query.since === 'string' ? req.query.since : undefined;
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        coupleSpace: {
+          select: {
+            id: true,
+            status: true,
+            streakCount: true,
+            latestWidgetType: true,
+            latestWidgetSender: true,
+            latestWidgetTimestamp: true,
+            latestWidgetContent: true,
+          },
+        },
+      },
+    });
+
+    const space = user?.coupleSpace;
+    if (!space) {
+      res.json({ status: 'UNPAIRED', unchanged: true, coupleSpace: null });
+      return;
+    }
+
+    const latestTs = space.latestWidgetTimestamp?.toISOString() ?? '';
+    const unchanged = Boolean(sinceParam && latestTs && sinceParam === latestTs);
+
+    res.json({
+      status: space.status,
+      unchanged,
+      coupleSpace: {
+        id: space.id,
+        status: space.status,
+        streakCount: space.streakCount,
+        latestWidgetType: space.latestWidgetType,
+        latestWidgetSender: space.latestWidgetSender,
+        latestWidgetTimestamp: latestTs,
+        ...(unchanged ? {} : { latestWidgetContent: space.latestWidgetContent }),
+      },
+    });
+  } catch (error) {
+    console.error('getWidgetStatus error:', error);
+    res.status(500).json({ error: 'Failed to fetch widget status' });
+  }
+};
+
+const updateDatesSchema = z.object({
+  anniversaryDate: z
+    .string()
+    .refine((val) => !isNaN(Date.parse(val)), 'Invalid anniversaryDate')
+    .optional(),
+  targetMeetDate: z
+    .string()
+    .refine((val) => !isNaN(Date.parse(val)), 'Invalid targetMeetDate')
+    .optional(),
+});
+
 export const updateDates = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    const parsed = updateDatesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid date format', details: parsed.error.format() });
+      return;
+    }
+
     const user = await prisma.user.findUnique({
       where: { id: req.user!.id },
       select: { coupleId: true },
@@ -300,7 +383,7 @@ export const updateDates = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
-    const { anniversaryDate, targetMeetDate } = req.body;
+    const { anniversaryDate, targetMeetDate } = parsed.data;
 
     const updated = await prisma.coupleSpace.update({
       where: { id: user.coupleId },
@@ -321,26 +404,28 @@ export const unpair = async (req: AuthRequest, res: Response): Promise<void> => 
     const userId = req.user!.id;
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      include: { coupleSpace: { include: { users: true } } },
+      include: { coupleSpace: true },
     });
 
     if (!user || !user.coupleSpace) {
-      res.status(400).json({ error: 'You are not connected to any space' });
+      res.json({ message: 'Space already unpaired.' });
       return;
     }
 
     const spaceId = user.coupleSpace.id;
 
-    // Disconnect both users from this couple space
-    await prisma.user.updateMany({
-      where: { coupleId: spaceId },
-      data: { coupleId: null },
-    });
+    await prisma.$transaction([
+      prisma.user.updateMany({
+        where: { coupleId: spaceId },
+        data: { coupleId: null },
+      }),
+      prisma.coupleSpace.update({
+        where: { id: spaceId },
+        data: { status: 'UNPAIRED' },
+      }),
+    ]);
 
-    await prisma.coupleSpace.update({
-      where: { id: spaceId },
-      data: { status: 'UNPAIRED' },
-    });
+    io.to(`space_${spaceId}`).emit('space:unpaired', { spaceId });
 
     res.json({ message: 'Successfully unpaired space. You can pair again whenever you wish.' });
   } catch (error) {
